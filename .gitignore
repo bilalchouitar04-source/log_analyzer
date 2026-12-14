@@ -1,0 +1,36 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime data and generated output
+data/
+*.db
+*.db-wal
+*.db-shm
+reports_output/
+logs/
+*.log
+!tests/sample_logs/*.log
+*.pdf
+
+# Secrets / local overrides (safe public config stays in config.yaml)
+config.local.yaml
+secrets.yaml
+.env
+.env.*
+!.env.example
+
+# Optional GeoIP databases (large and license-restricted)
+*.mmdb
+
+# Editors / OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store

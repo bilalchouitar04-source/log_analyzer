@@ -1,0 +1,70 @@
+version: 1
+
+app:
+  db_path: data/log_analyzer.db
+  timezone: local
+
+ingestion:
+  sample_lines: 20
+  watch_interval_seconds: 2.0
+  max_line_bytes: 65536
+  extensions: [".log", ".txt", ".json", ".jsonl", ".out"]
+
+enrichment:
+  geoip_database: ""            # e.g. C:\data\GeoLite2-City.mmdb (optional)
+  cache_size: 5000
+  internal_networks: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+  severity_weights:
+    INFO: 0
+    NOTICE: 1
+    WARNING: 3
+    ERROR: 5
+    CRITICAL: 8
+
+detectors:
+  enabled:
+    rules: true
+    statistical: true
+    ml: true
+  rules_file: rules/default_rules.yaml
+  correlation_window_seconds: 600
+  alert_repeat_seconds: 600
+  statistical:
+    warmup_events: 40
+    min_samples: 8
+    bucket_seconds: 60
+    zscore_threshold: 3.0
+  ml:
+    warmup_events: 50
+    min_samples: 40
+    contamination: 0.02
+    score_threshold: -0.35
+
+alerts:
+  enabled: false                # enable after filling SMTP / Telegram credentials
+  cooldown_seconds: 900
+  per_entity_cooldown_seconds: 1800
+  email:
+    enabled: false
+    smtp_host: ""
+    smtp_port: 587
+    use_tls: true
+    username: ""
+    password: ""
+    sender: ""
+    recipients: []
+  telegram:
+    enabled: false
+    bot_token: ""
+    chat_id: ""
+    timeout_seconds: 10
+
+reports:
+  output_dir: reports_output
+  include_events: 25
+  title: Intelligent Log Analysis Report
+  pdf: false
+
+logging:
+  level: INFO
+  file: logs/app.log

@@ -1,0 +1,94 @@
+"""ML detector warm-up, anomaly scoring and sklearn fallback tests."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+
+import core.detectors.ml as ml_module
+from core.detectors.ml import MlDetector
+from core.models import Event
+
+
+def make_normal(index: int) -> Event:
+    when = datetime(2026, 12, 10) + timedelta(minutes=index)
+    return Event(
+        timestamp=when,
+        source="ml-test",
+        format="web",
+        raw=f"GET /page/{index} HTTP/1.1 200 100",
+        message=f"GET /page/{index} 200",
+        event_template="GET /page/<NUM> <NUM>",
+        fields={"src_ip": "192.168.1.10", "status": 200},
+        severity="INFO",
+    )
+
+
+def make_anomaly() -> Event:
+    return Event(
+        timestamp=datetime(2026, 12, 10, 2, 0, 0),
+        source="ml-test",
+        format="web",
+        raw="POST /login?username=admin%27%20OR%201=1 HTTP/1.1 999 " + "A" * 600,
+        message="suspicious request",
+        event_template="POST /login <NUM>",
+        fields={
+            "src_ip": "203.0.113.50",
+            "status": 999,
+            "attack_patterns": ["sql_injection"],
+            "src_ip_class": "public",
+        },
+        severity="CRITICAL",
+    )
+
+
+def tuned_config(**overrides):
+    settings = {
+        "warmup_events": 40,
+        "min_samples": 40,
+        "contamination": 0.02,
+        "score_threshold": -0.35,
+        **overrides,
+    }
+    return {"detectors": {"enabled": {"ml": True}, "ml": settings}}
+
+
+def test_warmup_then_anomaly():
+    detector = MlDetector(tuned_config())
+    assert detector.observe([make_normal(i) for i in range(40)]) == []
+    assert detector.warmed_up is True
+    alerts = detector.observe([make_anomaly()])
+    assert any(alert.rule_id == "ml_anomaly" for alert in alerts)
+    assert alerts[0].entity == "203.0.113.50"
+    assert "score" in alerts[0].description
+
+
+def test_small_samples_do_not_crash():
+    detector = MlDetector(tuned_config(warmup_events=10, min_samples=20))
+    assert detector.observe([make_normal(i) for i in range(10)]) == []
+    assert detector.observe([make_normal(i) for i in range(10, 15)]) == []
+
+
+def test_state_roundtrip():
+    detector = MlDetector(tuned_config())
+    detector.observe([make_normal(i) for i in range(40)])
+    snapshot = json.loads(json.dumps(detector.state_snapshot()))
+    restored = MlDetector(tuned_config())
+    restored.load_state(snapshot)
+    assert restored.warmed_up is True
+    assert restored.observe([make_anomaly()])
+
+
+def test_fallback_without_sklearn(monkeypatch):
+    monkeypatch.setattr(ml_module, "SKLEARN_AVAILABLE", False)
+    monkeypatch.setattr(ml_module, "np", None)
+    detector = MlDetector(tuned_config(score_threshold=-0.5))
+    assert detector.observe([make_normal(i) for i in range(40)]) == []
+    assert detector.observe([make_anomaly()])
+
+
+def test_disabled_detector_is_silent():
+    config = tuned_config()
+    config["detectors"]["enabled"]["ml"] = False
+    detector = MlDetector(config)
+    assert detector.observe([make_anomaly()] * 60) == []

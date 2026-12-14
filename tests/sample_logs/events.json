@@ -1,0 +1,5 @@
+{"timestamp":"2026-12-10T10:00:00Z","level":"INFO","source":"iam-service","event":"login_success","message":"user svc_backup logged in from 198.51.100.20","src_ip":"198.51.100.20","user":"svc_backup"}
+{"timestamp":"2026-12-10T10:01:00Z","level":"WARNING","source":"iam-service","event":"auth_failure","message":"failed login for user admin from 198.51.100.20","src_ip":"198.51.100.20","user":"admin"}
+{"timestamp":"2026-12-10T10:02:00Z","level":"ERROR","source":"iam-service","event":"privilege_change","message":"new user admin_backdoor created by svc_backup","src_ip":"198.51.100.20","user":"admin_backdoor","actor":"svc_backup"}
+{"timestamp":"2026-12-10T10:03:00Z","level":"CRITICAL","source":"audit","event":"policy_violation","message":"admin_backdoor added to sudoers group","user":"admin_backdoor","actor":"svc_backup"}
+{"timestamp":"2026-12-10T10:04:00Z","level":"ERROR","source":"api","event":"error_rate","message":"database connection failures exceeded 20 in 1 minute","src_ip":"198.51.100.20","count":23}

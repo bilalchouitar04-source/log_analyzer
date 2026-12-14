@@ -1,0 +1,7 @@
+Dec 10 07:59:59 srv-01 kernel: [12345.678] usb 1-1: new high-speed USB device
+Dec 10 08:30:00 srv-01 CRON[900]: (root) CMD (/usr/local/bin/cleanup.sh)
+Dec 10 09:30:00 srv-01 app[500]: warning: cache hit ratio below threshold
+Dec 10 09:31:12 srv-01 sshd[1300]: error: maximum authentication attempts exceeded for invalid user test from 198.51.100.20
+Dec 10 09:32:00 srv-01 systemd[1]: Started Daily Cleanup of Temporary Directories.
+Jan 02 00:01:00 srv-01 app[501]: service restarted after maintenance window
+Dec 31 23:59:58 srv-01 app[502]: year rollover marker processed

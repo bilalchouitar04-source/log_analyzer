@@ -1,0 +1,20 @@
+Dec 10 08:01:12 srv-01 sshd[1201]: Accepted password for alice from 192.168.1.20 port 51234 ssh2
+Dec 10 08:05:44 srv-01 sshd[1202]: session opened for user alice by (uid=0)
+Dec 10 09:10:01 srv-01 sshd[1210]: Failed password for invalid user admin from 203.0.113.50 port 40101 ssh2
+Dec 10 09:10:02 srv-01 sshd[1210]: Failed password for invalid user admin from 203.0.113.50 port 40102 ssh2
+Dec 10 09:10:03 srv-01 sshd[1210]: Failed password for invalid user admin from 203.0.113.50 port 40103 ssh2
+Dec 10 09:10:04 srv-01 sshd[1210]: Failed password for invalid user root from 203.0.113.50 port 40104 ssh2
+Dec 10 09:10:05 srv-01 sshd[1210]: Failed password for root from 203.0.113.50 port 40105 ssh2
+Dec 10 09:10:06 srv-01 sshd[1210]: Failed password for invalid user oracle from 203.0.113.50 port 40106 ssh2
+Dec 10 09:10:07 srv-01 sshd[1210]: Failed password for invalid user test from 203.0.113.50 port 40107 ssh2
+Dec 10 09:10:08 srv-01 sshd[1210]: Failed password for invalid user guest from 203.0.113.50 port 40108 ssh2
+Dec 10 09:10:45 srv-01 sshd[1210]: Invalid user root from 203.0.113.50
+Dec 10 09:11:02 srv-01 sshd[1210]: Accepted password for root from 203.0.113.50 port 40210 ssh2
+Dec 10 09:15:10 srv-01 sudo: admin : TTY=pts/0 ; PWD=/home/admin ; USER=root ; COMMAND=/usr/bin/apt-get update
+Dec 10 09:15:20 srv-01 sudo: admin : TTY=pts/0 ; PWD=/home/admin ; USER=root ; COMMAND=/usr/bin/apt-get install nmap
+Dec 10 09:15:30 srv-01 sudo: admin : TTY=pts/0 ; PWD=/home/admin ; USER=root ; COMMAND=/bin/bash
+Dec 10 09:16:02 srv-01 sshd[1220]: authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 user=root
+Dec 10 09:16:05 srv-01 sshd[1220]: authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 user=admin
+Dec 10 09:16:08 srv-01 sshd[1220]: authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 user=oracle
+Dec 10 09:20:00 srv-01 sshd[1230]: error: maximum authentication attempts exceeded for invalid user test from 198.51.100.20
+Dec 10 09:25:00 srv-01 CRON[900]: (root) CMD (/usr/local/bin/backup.sh)

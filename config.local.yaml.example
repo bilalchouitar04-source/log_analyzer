@@ -1,0 +1,27 @@
+# Copy this file to config.local.yaml and fill in your secrets.
+# config.local.yaml is git-ignored; this example is safe to commit.
+
+version: 1
+
+alerts:
+  enabled: false
+  email:
+    enabled: false
+    smtp_host: "smtp.example.com"
+    smtp_port: 587
+    use_tls: true
+    username: "alerts@example.com"
+    password: "REPLACE_ME"
+    sender: "alerts@example.com"
+    recipients: ["ops@example.com"]
+  telegram:
+    enabled: false
+    bot_token: "REPLACE_ME"
+    chat_id: "REPLACE_ME"
+    timeout_seconds: 10
+
+enrichment:
+  geoip_database: "C:/data/GeoLite2-City.mmdb"
+
+reports:
+  pdf: false

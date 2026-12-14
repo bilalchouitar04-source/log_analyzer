@@ -1,0 +1,156 @@
+version: 1
+
+defaults:
+  window_seconds: 600
+  repeat_seconds: 600
+
+rules:
+  - id: ssh_brute_force
+    name: SSH brute-force attempt
+    type: threshold_group
+    enabled: true
+    severity: CRITICAL
+    match:
+      any:
+        - {field: event_template, contains: "Failed password"}
+        - {field: message, contains: "Failed password"}
+    group_by: [src_ip]
+    window_seconds: 600
+    threshold: 5
+    title: "SSH brute-force from {entity}"
+    description: "{count} failed SSH logins from {entity} within the correlation window."
+    tags: [auth, ssh, brute-force]
+
+  - id: ssh_invalid_user_burst
+    name: SSH username enumeration
+    type: threshold_group
+    enabled: true
+    severity: WARNING
+    match:
+      any:
+        - {field: message, contains: "Invalid user"}
+        - {field: message, contains: "authentication failure"}
+    group_by: [src_ip]
+    window_seconds: 600
+    threshold: 3
+    title: "SSH username enumeration from {entity}"
+    description: "{count} invalid-user/authentication failures from {entity}."
+    tags: [auth, enumeration]
+
+  - id: sudo_privilege_failures
+    name: sudo privilege escalation failures
+    type: threshold_group
+    enabled: true
+    severity: WARNING
+    match:
+      all:
+        - {field: event_template, contains: "sudo:"}
+        - {field: fields.target_user, equals: root}
+    group_by: [user]
+    window_seconds: 600
+    threshold: 3
+    title: "Repeated sudo privilege escalation failures by {entity}"
+    description: "{count} sudo commands targeting root by {entity}."
+    tags: [auth, privilege-escalation]
+
+  - id: root_login_from_remote
+    name: Successful remote root login
+    type: single
+    enabled: true
+    severity: CRITICAL
+    match:
+      all:
+        - {field: event_template, contains: "Accepted"}
+        - {field: fields.user, equals: root}
+    group_by: [src_ip]
+    title: "Successful root login from {entity}"
+    description: "Remote root login succeeded from {entity}."
+    tags: [auth, root-login]
+
+  - id: web_401_burst
+    name: Web 401 reconnaissance burst
+    type: threshold_group
+    enabled: true
+    severity: WARNING
+    match: {field: fields.status, equals: 401}
+    group_by: [src_ip]
+    window_seconds: 300
+    threshold: 3
+    title: "HTTP 401 burst from {entity}"
+    description: "{count} unauthorized responses returned to {entity}."
+    tags: [web, reconnaissance]
+
+  - id: web_403_burst
+    name: Web 403 reconnaissance burst
+    type: threshold_group
+    enabled: true
+    severity: WARNING
+    match: {field: fields.status, equals: 403}
+    group_by: [src_ip]
+    window_seconds: 300
+    threshold: 3
+    title: "HTTP 403 burst from {entity}"
+    description: "{count} forbidden responses returned to {entity}."
+    tags: [web, reconnaissance]
+
+  - id: web_404_burst
+    name: Web 404 path scanning
+    type: threshold_group
+    enabled: true
+    severity: WARNING
+    match: {field: fields.status, equals: 404}
+    group_by: [src_ip]
+    window_seconds: 300
+    threshold: 3
+    title: "HTTP 404 scan from {entity}"
+    description: "{count} missing resources requested by {entity}."
+    tags: [web, reconnaissance]
+
+  - id: sql_injection_attempt
+    name: SQL injection attempt
+    type: single
+    enabled: true
+    severity: CRITICAL
+    match: {field: fields.attack_patterns, contains: sql_injection}
+    group_by: [src_ip]
+    title: "SQL injection attempt from {entity}"
+    description: "Request path contains SQL injection payload: {message}"
+    tags: [web, sqli, injection]
+
+  - id: path_traversal_attempt
+    name: Path traversal attempt
+    type: threshold_group
+    enabled: true
+    severity: ERROR
+    match: {field: fields.attack_patterns, contains: path_traversal}
+    group_by: [src_ip]
+    window_seconds: 300
+    threshold: 2
+    title: "Path traversal attempts from {entity}"
+    description: "{count} path traversal payloads requested by {entity}."
+    tags: [web, traversal]
+
+  - id: web_server_error
+    name: Web server error
+    type: single
+    enabled: true
+    severity: ERROR
+    match: {field: fields.status, gte: 500}
+    group_by: [src_ip]
+    title: "HTTP 5xx error served to {entity}"
+    description: "Server error response: {message}"
+    tags: [web, error]
+
+  - id: privileged_user_created
+    name: Privileged user creation
+    type: single
+    enabled: true
+    severity: CRITICAL
+    match:
+      all:
+        - {field: message, contains: "admin_backdoor"}
+        - {field: message, contains: "created"}
+    group_by: [user]
+    title: "Privileged account created by {entity}"
+    description: "Audit event: {message}"
+    tags: [iam, privilege-escalation]
