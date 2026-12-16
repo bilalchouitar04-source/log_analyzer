@@ -45,6 +45,65 @@ class Event:
     offset: int = 0
     id: int | None = None
 
+    @property
+    def src_ip(self) -> str:
+        for key in ("src_ip", "source_ip", "ip", "remote_addr", "client_ip", "client"):
+            value = self.fields.get(key)
+            if value not in (None, "", [], {}):
+                return str(value)
+        return ""
+
+    @property
+    def user(self) -> str:
+        for key in ("user", "username", "actor", "uid"):
+            value = self.fields.get(key)
+            if value not in (None, "", [], {}):
+                return str(value)
+        return ""
+
+    @property
+    def host(self) -> str:
+        for key in ("host", "dst_host", "hostname", "server"):
+            value = self.fields.get(key)
+            if value not in (None, "", [], {}):
+                return str(value)
+        return ""
+
+    @property
+    def ip_class(self) -> str:
+        return str(self.fields.get("src_ip_class", ""))
+
+    @property
+    def network_scope(self) -> str:
+        return str(self.fields.get("network_scope") or self.ip_class or "")
+
+    @property
+    def process(self) -> str:
+        val = self.fields.get("process") or self.fields.get("facility") or ""
+        pid = self.fields.get("pid") or ""
+        return f"{val}[{pid}]" if val and pid else str(val)
+
+    @property
+    def port(self) -> str:
+        for key in ("dst_port", "port", "src_port"):
+            value = self.fields.get(key)
+            if value not in (None, "", [], {}):
+                return str(value)
+        return ""
+
+    @property
+    def action(self) -> str:
+        for key in ("action", "auth_method", "event", "method"):
+            value = self.fields.get(key)
+            if value not in (None, "", [], {}):
+                return str(value)
+        return ""
+
+    @property
+    def geo_label(self) -> str:
+        parts = [str(self.fields.get("src_city", "")).strip(), str(self.fields.get("src_country", "")).strip()]
+        return ", ".join(part for part in parts if part)
+
 
 @dataclass(slots=True)
 class Alert:
@@ -58,6 +117,7 @@ class Alert:
     description: str = ""
     score: float = 1.0
     tags: list[str] = field(default_factory=list)
+    mitre: list[str] = field(default_factory=list)
     timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
@@ -79,6 +139,8 @@ class Incident:
     summary: str = ""
     score: float = 0.0
     status: str = "open"
+    notes: str = ""
+    mitre: list[str] = field(default_factory=list)
     id: int | None = None
 
     def add_alert(self, alert: Alert) -> None:
@@ -86,11 +148,15 @@ class Incident:
         self.alerts.append(alert)
         if alert.event not in self.events:
             self.events.append(alert.event)
-        if alert.timestamp < self.first_seen:
-            self.first_seen = alert.timestamp
-        if alert.timestamp > self.last_seen:
-            self.last_seen = alert.timestamp
+        when = alert.timestamp or alert.event.timestamp
+        if when < self.first_seen:
+            self.first_seen = when
+        if when > self.last_seen:
+            self.last_seen = when
         if alert.entity not in self.entities:
             self.entities.append(alert.entity)
+        for tech in alert.mitre:
+            if tech and tech not in self.mitre:
+                self.mitre.append(tech)
         self.severity = max_severity([self.severity, alert.severity])
         self.score = round(self.score + alert.score, 2)

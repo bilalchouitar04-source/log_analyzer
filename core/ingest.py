@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -10,10 +13,35 @@ from typing import Iterable, Iterator
 
 from .config import resolve_path
 from .models import Event
-from .storage import Storage
 from .parsers import BaseParser, get_parser, registered_parsers
+from .parsers.base import extract_context_fields
+from .parsers.syslog import parse_syslog_timestamp, severity_from_text
+from .storage import Storage
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        ".idea",
+        ".vscode",
+    }
+)
+
+_LEADING_TS_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b"
+)
 
 
 class FallbackParser(BaseParser):
@@ -24,16 +52,47 @@ class FallbackParser(BaseParser):
     def parse(
         self, line: str, source: str, line_number: int = 0, offset: int = 0
     ) -> Event:
+        stripped = line.strip()
+        timestamp: datetime | None = None
+        match = _LEADING_TS_RE.match(stripped)
+        if match:
+            ts_text = match.group("ts").replace(",", ".")
+            timestamp = parse_syslog_timestamp(ts_text)
+        fields: dict[str, object] = {"unparsed": True}
+        fields.update(extract_context_fields(stripped))
         return self.make_event(
-            timestamp=datetime.now(),
+            timestamp=timestamp or datetime.now(),
             source=source,
             raw=line,
-            message=line.strip(),
-            fields={"unparsed": True},
+            message=stripped,
+            fields=fields,
             line_number=line_number,
             offset=offset,
-            severity="INFO",
+            severity=severity_from_text(stripped, default="INFO"),
         )
+
+
+def is_binary_file(path: Path, sample_bytes: int = 4096) -> bool:
+    """Return True when the initial bytes contain NUL characters."""
+    try:
+        with path.open("rb") as handle:
+            chunk = handle.read(sample_bytes)
+        return b"\x00" in chunk
+    except OSError:
+        return True
+
+
+def file_fingerprint(path: Path) -> str:
+    """Hash the first newline-terminated line (<=256B) to detect log rotation."""
+    try:
+        with path.open("rb") as handle:
+            chunk = handle.read(256)
+    except OSError:
+        return ""
+    newline = chunk.find(b"\n")
+    if newline == -1:
+        return ""
+    return hashlib.sha256(chunk[: newline + 1]).hexdigest()[:16]
 
 
 def detect_format(sample_lines: list[str]) -> str:
@@ -54,24 +113,54 @@ def expand_paths(
     paths: Iterable[Path | str],
     *,
     recursive: bool = False,
-    extensions: Iterable[str] = (".log", ".txt", ".json", ".jsonl", ".out"),
+    extensions: Iterable[str] = (".log", ".txt", ".json", ".jsonl", ".out", ".csv"),
+    ignore_dirs: Iterable[str] = DEFAULT_IGNORE_DIRS,
+    skip_binary: bool = True,
+    exclude_paths: Iterable[Path] = (),
 ) -> list[Path]:
-    """Expand files/directories into a sorted list of log files."""
+    """Expand files/directories into a sorted list of non-binary log files."""
     suffixes = {ext.lower() for ext in extensions}
+    ignored_dirs = {name.lower() for name in ignore_dirs}
+    excluded = {Path(item).resolve() for item in exclude_paths}
     found: set[Path] = set()
+
+    def _is_excluded(candidate: Path) -> bool:
+        resolved = candidate.resolve()
+        if resolved in excluded:
+            return True
+        return any(parent in excluded for parent in resolved.parents)
+
+    def _consider(candidate: Path) -> None:
+        if not candidate.is_file():
+            return
+        if _is_excluded(candidate):
+            return
+        if suffixes and candidate.suffix and candidate.suffix.lower() not in suffixes:
+            return
+        if skip_binary and is_binary_file(candidate):
+            logger.debug("Skipping binary file: %s", candidate)
+            return
+        found.add(candidate.resolve())
+
     for raw_path in paths:
         path = Path(raw_path).expanduser()
         if path.is_file():
-            found.add(path.resolve())
+            resolved = path.resolve()
+            if not (skip_binary and is_binary_file(resolved)):
+                found.add(resolved)
         elif path.is_dir():
-            candidates = path.rglob("*") if recursive else path.glob("*")
-            for candidate in candidates:
-                if candidate.is_file() and (
-                    not suffixes
-                    or not candidate.suffix
-                    or candidate.suffix.lower() in suffixes
-                ):
-                    found.add(candidate.resolve())
+            if recursive:
+                for root, dirs, files in os.walk(path):
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if d.lower() not in ignored_dirs and not _is_excluded(Path(root) / d)
+                    ]
+                    for filename in files:
+                        _consider(Path(root) / filename)
+            else:
+                for candidate in path.glob("*"):
+                    _consider(candidate)
         else:
             logger.warning("Path does not exist: %s", path)
     return sorted(found)
@@ -89,6 +178,8 @@ def read_events(
     from_offset: int = 0,
     sample_lines: int = 20,
     max_line_bytes: int = 65536,
+    complete_lines_only: bool = False,
+    start_line_number: int = 1,
 ) -> Iterator[Event]:
     """Read events from a file, tracking byte offsets for each yielded line."""
     file_path = Path(path)
@@ -100,17 +191,28 @@ def read_events(
             sample = [_decode(handle.readline()) for _ in range(max(1, sample_lines))]
             parser_name = detect_format(sample)
             handle.seek(max(0, from_offset))
-        try:
-            parser = get_parser(parser_name)
-        except KeyError:
-            logger.warning("Unknown parser %s for %s; falling back to raw", parser_name, file_path)
-            parser = fallback
-        for line_number, raw_line in enumerate(handle, start=1):
+        if parser_name == "raw":
+            parser: BaseParser = fallback
+        else:
+            try:
+                parser = get_parser(parser_name)
+            except KeyError:
+                logger.warning("Unknown parser %s for %s; falling back to raw", parser_name, file_path)
+                parser = fallback
+
+        line_number = max(1, start_line_number)
+        while True:
+            raw_line = handle.readline()
+            if not raw_line:
+                break
+            if complete_lines_only and not raw_line.endswith(b"\n"):
+                break
             if len(raw_line) > max_line_bytes:
                 raw_line = raw_line[:max_line_bytes]
             offset = handle.tell()
             text = _decode(raw_line)
             if not text.strip():
+                line_number += 1
                 continue
             try:
                 event = parser.parse(text, source_name, line_number, offset)
@@ -120,6 +222,7 @@ def read_events(
             if event is None:
                 event = fallback.parse(text, source_name, line_number, offset)
             yield event
+            line_number += 1
 
 
 class FileIngestor:
@@ -132,10 +235,67 @@ class FileIngestor:
         self.sample_lines = int(ingestion.get("sample_lines", 20))
         self.max_line_bytes = int(ingestion.get("max_line_bytes", 65536))
         self.interval = float(ingestion.get("watch_interval_seconds", 2.0))
-        self.extensions = tuple(ingestion.get("extensions", [".log", ".txt", ".json", ".jsonl", ".out"]))
+        self.extensions = tuple(
+            ingestion.get("extensions", [".log", ".txt", ".json", ".jsonl", ".out", ".csv"])
+        )
+        self.ignore_dirs = tuple(ingestion.get("ignore_dirs", DEFAULT_IGNORE_DIRS))
+        self.skip_binary = bool(ingestion.get("skip_binary", True))
+        self._format_cache: dict[Path, str] = {}
+        self._fingerprints: dict[Path, str] = {}
+        self._exclude_paths = self._internal_paths(config)
+
+    @staticmethod
+    def _internal_paths(config: dict) -> list[Path]:
+        paths: list[Path] = []
+        db_val = config.get("app", {}).get("db_path")
+        if db_val:
+            db_path = resolve_path(str(db_val))
+            paths.extend([db_path, db_path.with_suffix(db_path.suffix + "-wal"), db_path.with_suffix(db_path.suffix + "-shm")])
+        log_file = config.get("logging", {}).get("file")
+        if log_file:
+            paths.append(resolve_path(str(log_file)))
+        report_dir = config.get("reports", {}).get("output_dir")
+        if report_dir:
+            paths.append(resolve_path(str(report_dir)))
+        return paths
 
     def files(self, paths: Iterable[Path | str], recursive: bool = False) -> list[Path]:
-        return expand_paths(paths, recursive=recursive, extensions=self.extensions)
+        return expand_paths(
+            paths,
+            recursive=recursive,
+            extensions=self.extensions,
+            ignore_dirs=self.ignore_dirs,
+            skip_binary=self.skip_binary,
+            exclude_paths=self._exclude_paths,
+        )
+
+    def _detect_and_cache_format(self, path: Path) -> str:
+        cached = self._format_cache.get(path)
+        if cached:
+            return cached
+        with path.open("rb") as handle:
+            sample = [_decode(handle.readline()) for _ in range(max(1, self.sample_lines))]
+        detected = detect_format(sample)
+        self._format_cache[path] = detected
+        return detected
+
+    def _check_rotation(self, path: Path, offset: int, size: int) -> int:
+        if offset <= 0:
+            return 0
+        if size < offset:
+            self._format_cache.pop(path, None)
+            self._fingerprints.pop(path, None)
+            self.storage.set_offset(path, 0)
+            return 0
+        previous_fp = self._fingerprints.get(path, "")
+        current_fp = file_fingerprint(path)
+        if previous_fp and current_fp and previous_fp != current_fp:
+            logger.info("Detected log rotation via header change for %s", path)
+            self._format_cache.pop(path, None)
+            self._fingerprints[path] = current_fp
+            self.storage.set_offset(path, 0)
+            return 0
+        return offset
 
     def scan(
         self,
@@ -146,11 +306,23 @@ class FileIngestor:
         """Read new bytes since each checkpoint, or the full file with ``reset``."""
         events: list[Event] = []
         for path in self.files(paths, recursive):
-            from_offset = 0 if reset else self.storage.get_offset(path)
             try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if reset:
+                from_offset = 0
+                self._format_cache.pop(path, None)
+            else:
+                from_offset = self._check_rotation(path, self.storage.get_offset(path), size)
+                if size <= from_offset:
+                    continue
+            try:
+                parser_name = self._detect_and_cache_format(path)
                 file_events = list(
                     read_events(
                         path,
+                        parser_name=parser_name,
                         from_offset=from_offset,
                         sample_lines=self.sample_lines,
                         max_line_bytes=self.max_line_bytes,
@@ -160,7 +332,11 @@ class FileIngestor:
                 logger.exception("Could not read %s", path)
                 continue
             events.extend(file_events)
-            self.storage.set_offset(path, path.stat().st_size)
+            new_offset = file_events[-1].offset if file_events else size
+            fp = file_fingerprint(path)
+            if fp:
+                self._fingerprints[path] = fp
+            self.storage.set_offset(path, max(from_offset, new_offset))
             logger.info("Scanned %s: %d events", path, len(file_events))
         return events
 
@@ -173,30 +349,35 @@ class FileIngestor:
         """Yield batches of newly appended events until ``stop_event`` is set."""
         while not stop_event.is_set():
             for path in self.files(paths, recursive):
+                if stop_event.is_set():
+                    break
                 try:
                     size = path.stat().st_size
                 except OSError:
                     continue
-                offset = self.storage.get_offset(path)
-                if size < offset:  # file rotated or truncated
-                    offset = 0
-                    self.storage.set_offset(path, 0)
+                offset = self._check_rotation(path, self.storage.get_offset(path), size)
                 if size <= offset:
                     continue
                 try:
+                    parser_name = self._detect_and_cache_format(path)
                     batch = list(
                         read_events(
                             path,
+                            parser_name=parser_name,
                             from_offset=offset,
                             sample_lines=self.sample_lines,
                             max_line_bytes=self.max_line_bytes,
+                            complete_lines_only=True,
                         )
                     )
                 except OSError:
                     logger.exception("Could not tail %s", path)
                     continue
-                self.storage.set_offset(path, size)
                 if batch:
+                    self.storage.set_offset(path, batch[-1].offset)
+                    fp = file_fingerprint(path)
+                    if fp:
+                        self._fingerprints[path] = fp
                     logger.info("Tailed %d new events from %s", len(batch), path)
                     yield batch
             stop_event.wait(self.interval)

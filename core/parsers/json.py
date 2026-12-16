@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..models import Event
-from .base import BaseParser, register_parser
+from .base import BaseParser, extract_context_fields, normalize_tokens, register_parser
 
 _TIMESTAMP_KEYS = ("timestamp", "@timestamp", "time", "datetime", "ts")
 _MESSAGE_KEYS = ("message", "msg", "event", "log", "text")
@@ -72,6 +72,10 @@ class JsonParser(BaseParser):
             fields["src_ip"] = str(ip_value)
         if user_value:
             fields["user"] = str(user_value)
+        if "status_code" in payload and "status" not in fields:
+            fields["status"] = payload["status_code"]
+        for key, value in extract_context_fields(message).items():
+            fields.setdefault(key, value)
         fields["payload"] = payload
 
         return self.make_event(
@@ -83,5 +87,5 @@ class JsonParser(BaseParser):
             line_number=line_number,
             offset=offset,
             severity=severity if severity in {"DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "CRITICAL"} else "INFO",
-            template_message=re.sub(r"\b\d+\b", "<NUM>", message),
+            template_message=normalize_tokens(message),
         )

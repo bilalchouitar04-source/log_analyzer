@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import statistics
+from pathlib import Path
 from typing import Any
 
 from ..models import Alert, Event, severity_rank
@@ -24,12 +25,15 @@ except Exception:  # pragma: no cover - exercised only without scikit-learn
 class MlDetector:
     """Scores unusual events after enough baseline history has been collected."""
 
+    FEATURE_COUNT = 6
+
     def __init__(self, config: dict):
         settings = config.get("detectors", {}).get("ml", {})
         self.enabled = bool(config.get("detectors", {}).get("enabled", {}).get("ml", True))
         self.warmup_events = max(10, int(settings.get("warmup_events", 50)))
         self.min_samples = max(8, int(settings.get("min_samples", 40)))
-        self.fit_interval = 20
+        self.max_samples = max(self.min_samples, int(settings.get("max_samples", 1000)))
+        self.fit_interval = max(1, int(settings.get("fit_interval", 20)))
         self.contamination = min(
             0.5, max(0.001, float(settings.get("contamination", 0.02)))
         )
@@ -41,18 +45,21 @@ class MlDetector:
         self.model: Any | None = None
         self._means: list[float] = []
         self._stds: list[float] = []
-        self.last_fit = 0
-        self.scored_upto = 0
+        self.events_since_fit = 0
         if not SKLEARN_AVAILABLE and self.enabled:
             logger.warning("scikit-learn unavailable; ML detector uses a numeric fallback")
 
     @staticmethod
     def entity(event: Event) -> str:
-        for key in ("src_ip", "source_ip", "user", "host"):
-            value = event.fields.get(key)
-            if value not in (None, "", [], {}):
-                return str(value)
-        return "unknown"
+        if event.src_ip:
+            return event.src_ip
+        if event.user:
+            return event.user
+        if event.host and event.host != "unknown":
+            return event.host
+        if event.source:
+            return Path(event.source).name
+        return "local"
 
     @staticmethod
     def features(event: Event) -> list[float]:
@@ -68,27 +75,33 @@ class MlDetector:
             event.timestamp.hour / 24.0,
         ]
 
+    def _trim_window(self) -> None:
+        if len(self.samples) > self.max_samples:
+            self.samples = self.samples[-self.max_samples :]
+            self.entities = self.entities[-self.max_samples :]
+
     def _fit(self) -> None:
         if len(self.samples) < self.min_samples:
             self.model = None
             return
+        window = self.samples[-self.max_samples :]
         if SKLEARN_AVAILABLE and np is not None and IsolationForest is not None:
             try:
-                data = np.asarray(self.samples, dtype=float)
+                data = np.asarray(window, dtype=float)
                 self.model = IsolationForest(
                     n_estimators=100,
                     contamination=self.contamination,
                     random_state=42,
                 ).fit(data)
-                self.last_fit = len(self.samples)
+                self.events_since_fit = 0
                 return
             except Exception:
                 logger.warning("Isolation Forest fit failed; using numeric fallback", exc_info=True)
         self.model = None
-        columns = list(zip(*self.samples))
+        columns = list(zip(*window))
         self._means = [statistics.fmean(column) for column in columns]
         self._stds = [statistics.pstdev(column) or 1.0 for column in columns]
-        self.last_fit = len(self.samples)
+        self.events_since_fit = 0
 
     def _score(self, vector: list[float]) -> float:
         if self.model is not None and np is not None:
@@ -107,21 +120,24 @@ class MlDetector:
     def load_state(self, payload: dict[str, Any] | None) -> None:
         if not isinstance(payload, dict):
             return
-        self.samples = [
-            [float(value) for value in vector]
-            for vector in payload.get("samples", [])
-            if isinstance(vector, (list, tuple))
-        ]
-        self.entities = [str(item) for item in payload.get("entities", [])]
-        self.total_events = int(payload.get("total_events", 0))
+        raw_samples = payload.get("samples", [])
+        raw_entities = payload.get("entities", [])
+        samples: list[list[float]] = []
+        entities: list[str] = []
+        for idx, vector in enumerate(raw_samples):
+            if isinstance(vector, (list, tuple)) and len(vector) == self.FEATURE_COUNT:
+                samples.append([float(value) for value in vector])
+                entities.append(str(raw_entities[idx]) if idx < len(raw_entities) else "unknown")
+        self.samples = samples[-self.max_samples :]
+        self.entities = entities[-self.max_samples :]
+        self.total_events = int(payload.get("total_events", len(self.samples)))
         self.warmed_up = bool(payload.get("warmed_up", False))
-        self.scored_upto = len(self.samples)
+        self.events_since_fit = 0
         if self.warmed_up:
             self._fit()
-            self.scored_upto = len(self.samples)
 
     def state_snapshot(self) -> dict[str, Any]:
-        keep = 500
+        keep = min(500, self.max_samples)
         return {
             "total_events": self.total_events,
             "warmed_up": self.warmed_up,
@@ -134,27 +150,34 @@ class MlDetector:
         if not self.enabled or not events:
             return []
         ordered = sorted(events, key=lambda item: item.timestamp)
-        alerts: list[Alert] = []
+        pending: list[tuple[Event, list[float], str]] = []
         for event in ordered:
+            vector = self.features(event)
+            entity = self.entity(event)
             self.total_events += 1
-            self.samples.append(self.features(event))
-            self.entities.append(self.entity(event))
-            if not self.warmed_up and self.total_events >= self.warmup_events:
-                self.warmed_up = True
-                self._fit()
-                self.scored_upto = len(self.samples)
+            self.samples.append(vector)
+            self.entities.append(entity)
+            if not self.warmed_up:
+                if self.total_events >= self.warmup_events:
+                    self.warmed_up = True
+                    self._trim_window()
+                    self._fit()
                 continue
-            if self.warmed_up and len(self.samples) - self.last_fit >= self.fit_interval:
-                self._fit()
-                self.scored_upto = len(self.samples)
+            pending.append((event, vector, entity))
+            self.events_since_fit += 1
 
-        start = self.scored_upto
-        for index in range(start, len(self.samples)):
-            score = self._score(self.samples[index])
+        self._trim_window()
+        if not self.warmed_up or not pending:
+            return []
+
+        if self.model is None and not self._means and len(self.samples) >= self.min_samples:
+            self._fit()
+
+        alerts: list[Alert] = []
+        for event, vector, entity in pending:
+            score = self._score(vector)
             if score > self.threshold:
                 continue
-            event = ordered[index - start]
-            entity = self.entities[index]
             severity = "ERROR" if score < self.threshold - 0.2 else "WARNING"
             alerts.append(
                 Alert(
@@ -166,7 +189,10 @@ class MlDetector:
                     description=f"Unusual event pattern detected (anomaly score {score:.3f}).",
                     score=round(max(1.0, -score * 10), 2),
                     tags=["ml", "anomaly"],
+                    mitre=["T1078"],
                 )
             )
-        self.scored_upto = len(self.samples)
+
+        if self.events_since_fit >= self.fit_interval:
+            self._fit()
         return alerts

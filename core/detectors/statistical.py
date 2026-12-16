@@ -110,11 +110,13 @@ class StatisticalDetector:
             if not already_warm:
                 record["known"] = True
             bucket = self._bucket(event.timestamp)
-            record["counts"][bucket] = record["counts"].get(bucket, 0) + 1
-            if len(record["counts"]) > MAX_BUCKETS_PER_ENTITY:
+            counts = record["counts"]
+            counts[bucket] = counts.get(bucket, 0) + 1
+            if len(counts) > MAX_BUCKETS_PER_ENTITY + 16:
                 record["counts"] = dict(
-                    sorted(record["counts"].items())[-MAX_BUCKETS_PER_ENTITY:]
+                    sorted(counts.items())[-MAX_BUCKETS_PER_ENTITY:]
                 )
+                counts = record["counts"]
 
             if self.state["total_events"] >= self.warmup_events:
                 self.state["warmed_up"] = True
@@ -136,18 +138,20 @@ class StatisticalDetector:
                     )
                 )
 
-            samples = [count for key, count in sorted(record["counts"].items()) if key <= bucket]
-            if len(samples) < self.min_samples:
+            if len(counts) < self.min_samples:
                 continue
-            baseline = samples[:-1]
+            baseline = [count for key, count in counts.items() if key < bucket]
             if len(baseline) < self.min_samples - 1:
                 continue
             mean = statistics.fmean(baseline)
             deviation = statistics.pstdev(baseline)
-            current = samples[-1]
-            zscore = (current - mean) / deviation if deviation > 0 else (
-                0.0 if current == mean else float("inf")
-            )
+            current = counts[bucket]
+            if deviation > 0:
+                zscore = (current - mean) / deviation
+            elif current - mean >= max(3.0, self.zscore_threshold):
+                zscore = float("inf")
+            else:
+                zscore = 0.0
             if zscore >= self.zscore_threshold:
                 alerts.append(
                     self._alert(
@@ -158,7 +162,7 @@ class StatisticalDetector:
                         "ERROR",
                         f"{current} events in one bucket for '{entity}' "
                         f"(baseline mean {mean:.2f}, z={zscore:.2f}).",
-                        min(10.0, 3.0 + zscore),
+                        min(10.0, 3.0 + min(zscore, 7.0)),
                     )
                 )
         return alerts

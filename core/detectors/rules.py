@@ -29,6 +29,9 @@ def _get_field(event: Event, name: str) -> Any:
 
 def _condition_matches(event: Event, condition: dict[str, Any]) -> bool:
     value = _get_field(event, str(condition.get("field", "")))
+    if "exists" in condition:
+        exists = value not in (None, "", [], {})
+        return exists is bool(condition["exists"])
     if "equals" in condition:
         expected = condition["equals"]
         if isinstance(expected, (int, float)) and isinstance(value, (int, float, str)):
@@ -37,6 +40,14 @@ def _condition_matches(event: Event, condition: dict[str, Any]) -> bool:
             except (TypeError, ValueError):
                 return False
         return str(value).strip().lower() == str(expected).strip().lower()
+    if "not_equals" in condition:
+        expected = condition["not_equals"]
+        if isinstance(expected, (int, float)) and isinstance(value, (int, float, str)):
+            try:
+                return float(value) != float(expected)
+            except (TypeError, ValueError):
+                return True
+        return str(value).strip().lower() != str(expected).strip().lower()
     if "in" in condition:
         return str(value).strip().lower() in {
             str(item).strip().lower() for item in condition["in"]
@@ -46,6 +57,14 @@ def _condition_matches(event: Event, condition: dict[str, Any]) -> bool:
         if isinstance(value, (list, tuple, set)):
             return any(str(item).strip().lower() == needle for item in value)
         return needle in str(value).lower()
+    if "not_contains" in condition:
+        needle = str(condition["not_contains"]).strip().lower()
+        if isinstance(value, (list, tuple, set)):
+            return all(str(item).strip().lower() != needle for item in value)
+        return needle not in str(value).lower()
+    if "startswith" in condition:
+        prefix = str(condition["startswith"]).strip().lower()
+        return str(value).strip().lower().startswith(prefix)
     if "regex" in condition:
         try:
             return re.search(str(condition["regex"]), str(value), re.I) is not None
@@ -63,9 +82,11 @@ def _condition_matches(event: Event, condition: dict[str, Any]) -> bool:
 
 
 def matches(event: Event, spec: dict[str, Any] | None) -> bool:
-    """Evaluate a rule match spec with nested ``all``/``any`` groups."""
+    """Evaluate a rule match spec with nested ``all``/``any``/``not`` groups."""
     if not spec:
         return False
+    if "not" in spec:
+        return not matches(event, spec["not"])
     if "all" in spec:
         return all(matches(event, item) for item in spec["all"])
     if "any" in spec:
@@ -96,16 +117,18 @@ class RuleDetector:
             for rule in payload.get("rules", []) or []
             if rule.get("id") and rule.get("enabled", True)
         ]
-        self._windows: dict[str, dict[str, deque[datetime]]] = {}
+        self._windows: dict[str, dict[str, deque[tuple[datetime, str]]]] = {}
         self._last_alert: dict[str, dict[str, datetime]] = {}
 
     @staticmethod
     def _entity(event: Event, group_by: list[str]) -> str:
-        for name in group_by or ["src_ip", "user"]:
+        for name in list(group_by or []) + ["src_ip", "user", "host"]:
             value = _get_field(event, name)
             if value not in (None, "", [], {}):
                 return str(value)
-        return "unknown"
+        if event.source:
+            return Path(event.source).name
+        return "local"
 
     @staticmethod
     def _format(template: Any, **values: Any) -> str:
@@ -134,6 +157,7 @@ class RuleDetector:
             description=self._format(rule.get("description", ""), **values),
             score=score,
             tags=list(rule.get("tags", []) or []),
+            mitre=list(rule.get("mitre", []) or []),
         )
 
     def _allowed(
@@ -159,6 +183,7 @@ class RuleDetector:
         window = int(rule.get("window_seconds", self.defaults.get("window_seconds", 600)))
         threshold = max(1, int(rule.get("threshold", 1)))
         group_by = list(rule.get("group_by", ["src_ip"]) or [])
+        distinct_field = str(rule.get("distinct_field", "") or "")
         alerts: list[Alert] = []
         for event in events:
             if not self._eligible(rule, event) or not matches(event, rule.get("match")):
@@ -167,11 +192,23 @@ class RuleDetector:
             rule_windows = self._windows.setdefault(rule_id, {})
             bucket = rule_windows.setdefault(entity, deque())
             cutoff = event.timestamp - timedelta(seconds=window)
-            while bucket and bucket[0] < cutoff:
-                bucket.popleft()
-            bucket.append(event.timestamp)
-            if len(bucket) >= threshold and self._allowed(rule, rule_id, entity, event.timestamp):
-                alerts.append(self._alert(rule, event, entity, len(bucket)))
+            if bucket and event.timestamp < bucket[-1][0]:
+                bucket = deque(
+                    item for item in bucket if cutoff <= item[0] <= event.timestamp
+                )
+                rule_windows[entity] = bucket
+            else:
+                while bucket and bucket[0][0] < cutoff:
+                    bucket.popleft()
+            distinct_val = str(_get_field(event, distinct_field) or "") if distinct_field else ""
+            bucket.append((event.timestamp, distinct_val))
+            metric_count = (
+                len({val for _, val in bucket if val})
+                if distinct_field
+                else len(bucket)
+            )
+            if metric_count >= threshold and self._allowed(rule, rule_id, entity, event.timestamp):
+                alerts.append(self._alert(rule, event, entity, metric_count))
                 self._remember(rule_id, entity, event.timestamp)
         return alerts
 

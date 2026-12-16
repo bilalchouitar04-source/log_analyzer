@@ -7,7 +7,13 @@ import smtplib
 import urllib.request
 from datetime import datetime, timedelta
 
-from alerts import AlertManager, CooldownGuard, EmailDispatcher, TelegramDispatcher
+from alerts import (
+    AlertManager,
+    CooldownGuard,
+    EmailDispatcher,
+    TelegramDispatcher,
+    WebhookDispatcher,
+)
 from alerts.base import DispatchResult, Dispatcher
 from core.models import Alert, Event
 
@@ -145,3 +151,35 @@ def test_disabled_dispatchers_do_not_send():
     alert = make_alert()
     assert not EmailDispatcher({}).send(alert).success
     assert not TelegramDispatcher({}).send(alert).success
+    assert not WebhookDispatcher({}).send(alert).success
+
+
+def test_webhook_dispatcher_and_pair_escalation(monkeypatch):
+    posted: list[bytes] = []
+
+    class FakeResponse:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        posted.append(request.data or b"")
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    wh = WebhookDispatcher({"enabled": True, "url": "https://hooks.example.test/abc", "format": "slack"})
+    res = wh.send(make_alert())
+    assert res.success
+    assert "text" in json.loads(posted[0])
+
+    # Pair cooldown with severity escalation allows CRITICAL right after WARNING
+    now = datetime(2026, 12, 10, 12, 0, 0)
+    guard = CooldownGuard(rule_seconds=0, entity_seconds=0, pair_seconds=900, allow_severity_escalation=True)
+    assert guard.check_and_record("web_404", "203.0.113.50", now, severity="WARNING")
+    assert not guard.check_and_record("web_404", "203.0.113.50", now + timedelta(seconds=10), severity="WARNING")
+    assert guard.check_and_record("web_404", "203.0.113.50", now + timedelta(seconds=10), severity="CRITICAL")
+    assert guard.check_and_record("web_404", "198.51.100.20", now + timedelta(seconds=10), severity="WARNING")

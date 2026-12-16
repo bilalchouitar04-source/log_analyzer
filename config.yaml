@@ -8,7 +8,22 @@ ingestion:
   sample_lines: 20
   watch_interval_seconds: 2.0
   max_line_bytes: 65536
-  extensions: [".log", ".txt", ".json", ".jsonl", ".out"]
+  extensions: [".log", ".txt", ".json", ".jsonl", ".out", ".csv"]
+  ignore_dirs:
+    - ".git"
+    - ".hg"
+    - ".svn"
+    - ".venv"
+    - "venv"
+    - "env"
+    - "__pycache__"
+    - ".pytest_cache"
+    - ".mypy_cache"
+    - ".ruff_cache"
+    - "node_modules"
+    - ".idea"
+    - ".vscode"
+  skip_binary: true
 
 enrichment:
   geoip_database: ""            # e.g. C:\data\GeoLite2-City.mmdb (optional)
@@ -37,13 +52,18 @@ detectors:
   ml:
     warmup_events: 50
     min_samples: 40
+    max_samples: 1000
+    fit_interval: 20
     contamination: 0.02
     score_threshold: -0.35
 
 alerts:
-  enabled: false                # enable after filling SMTP / Telegram credentials
+  enabled: false                # enable after filling SMTP / Telegram / Webhook credentials
+  auto_dispatch: false          # automatically send alerts during scan / live watch
   cooldown_seconds: 900
   per_entity_cooldown_seconds: 1800
+  per_pair_cooldown_seconds: 900
+  allow_severity_escalation: true
   email:
     enabled: false
     smtp_host: ""
@@ -57,6 +77,11 @@ alerts:
     enabled: false
     bot_token: ""
     chat_id: ""
+    timeout_seconds: 10
+  webhook:
+    enabled: false
+    url: ""
+    format: "generic"           # generic | slack | discord
     timeout_seconds: 10
 
 reports:

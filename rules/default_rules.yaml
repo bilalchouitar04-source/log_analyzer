@@ -10,10 +10,12 @@ rules:
     type: threshold_group
     enabled: true
     severity: CRITICAL
+    mitre: [T1110, T1110.001]
     match:
       any:
         - {field: event_template, contains: "Failed password"}
         - {field: message, contains: "Failed password"}
+        - {field: message, contains: "maximum authentication attempts"}
     group_by: [src_ip]
     window_seconds: 600
     threshold: 5
@@ -26,10 +28,12 @@ rules:
     type: threshold_group
     enabled: true
     severity: WARNING
+    mitre: [T1110.003, T1087]
     match:
       any:
         - {field: message, contains: "Invalid user"}
         - {field: message, contains: "authentication failure"}
+        - {field: fields.auth_method, equals: auth_disconnect}
     group_by: [src_ip]
     window_seconds: 600
     threshold: 3
@@ -38,10 +42,11 @@ rules:
     tags: [auth, enumeration]
 
   - id: sudo_privilege_failures
-    name: sudo privilege escalation failures
+    name: sudo privilege escalation activity
     type: threshold_group
     enabled: true
     severity: WARNING
+    mitre: [T1548.003]
     match:
       all:
         - {field: event_template, contains: "sudo:"}
@@ -49,7 +54,7 @@ rules:
     group_by: [user]
     window_seconds: 600
     threshold: 3
-    title: "Repeated sudo privilege escalation failures by {entity}"
+    title: "Repeated sudo privilege escalation activity by {entity}"
     description: "{count} sudo commands targeting root by {entity}."
     tags: [auth, privilege-escalation]
 
@@ -58,6 +63,7 @@ rules:
     type: single
     enabled: true
     severity: CRITICAL
+    mitre: [T1078.003]
     match:
       all:
         - {field: event_template, contains: "Accepted"}
@@ -72,6 +78,7 @@ rules:
     type: threshold_group
     enabled: true
     severity: WARNING
+    mitre: [T1110, T1595]
     match: {field: fields.status, equals: 401}
     group_by: [src_ip]
     window_seconds: 300
@@ -85,6 +92,7 @@ rules:
     type: threshold_group
     enabled: true
     severity: WARNING
+    mitre: [T1595.003]
     match: {field: fields.status, equals: 403}
     group_by: [src_ip]
     window_seconds: 300
@@ -98,12 +106,14 @@ rules:
     type: threshold_group
     enabled: true
     severity: WARNING
+    mitre: [T1595.003]
     match: {field: fields.status, equals: 404}
     group_by: [src_ip]
+    distinct_field: fields.path
     window_seconds: 300
     threshold: 3
     title: "HTTP 404 scan from {entity}"
-    description: "{count} missing resources requested by {entity}."
+    description: "{count} distinct missing resources requested by {entity}."
     tags: [web, reconnaissance]
 
   - id: sql_injection_attempt
@@ -111,17 +121,55 @@ rules:
     type: single
     enabled: true
     severity: CRITICAL
+    mitre: [T1190]
     match: {field: fields.attack_patterns, contains: sql_injection}
     group_by: [src_ip]
     title: "SQL injection attempt from {entity}"
     description: "Request path contains SQL injection payload: {message}"
     tags: [web, sqli, injection]
 
+  - id: xss_attempt
+    name: Cross-site scripting (XSS) attempt
+    type: single
+    enabled: true
+    severity: ERROR
+    mitre: [T1190, T1059.007]
+    match: {field: fields.attack_patterns, contains: xss}
+    group_by: [src_ip]
+    title: "XSS attempt from {entity}"
+    description: "Request path contains XSS payload: {message}"
+    tags: [web, xss, injection]
+
+  - id: cmd_injection_attempt
+    name: Command injection attempt
+    type: single
+    enabled: true
+    severity: CRITICAL
+    mitre: [T1190, T1059]
+    match: {field: fields.attack_patterns, contains: cmd_injection}
+    group_by: [src_ip]
+    title: "Command injection attempt from {entity}"
+    description: "Request path contains command injection payload: {message}"
+    tags: [web, rce, injection]
+
+  - id: scanner_user_agent
+    name: Automated vulnerability scanner detected
+    type: single
+    enabled: true
+    severity: WARNING
+    mitre: [T1595.002]
+    match: {field: fields.attack_patterns, contains: scanner}
+    group_by: [src_ip]
+    title: "Scanner activity from {entity}"
+    description: "Known offensive scanner user-agent observed: {message}"
+    tags: [web, scanner, reconnaissance]
+
   - id: path_traversal_attempt
     name: Path traversal attempt
     type: threshold_group
     enabled: true
     severity: ERROR
+    mitre: [T1190, T1083]
     match: {field: fields.attack_patterns, contains: path_traversal}
     group_by: [src_ip]
     window_seconds: 300
@@ -135,6 +183,7 @@ rules:
     type: single
     enabled: true
     severity: ERROR
+    mitre: [T1499]
     match: {field: fields.status, gte: 500}
     group_by: [src_ip]
     title: "HTTP 5xx error served to {entity}"
@@ -142,15 +191,40 @@ rules:
     tags: [web, error]
 
   - id: privileged_user_created
-    name: Privileged user creation
+    name: Privileged user creation or elevation
     type: single
     enabled: true
     severity: CRITICAL
+    mitre: [T1136, T1098]
     match:
-      all:
-        - {field: message, contains: "admin_backdoor"}
-        - {field: message, contains: "created"}
-    group_by: [user]
-    title: "Privileged account created by {entity}"
+      any:
+        - all:
+            - {field: message, contains: "admin_backdoor"}
+            - {field: message, contains: "created"}
+        - all:
+            - {field: message, regex: "(?:new user|useradd|adduser|created)"}
+            - {field: message, regex: "(?:admin|sudo|wheel|root|backdoor|privilege)"}
+        - {field: message, regex: "(?:added to sudoers|usermod.*-aG\\s*(?:sudo|wheel|admin))"}
+        - {field: fields.privilege_change, equals: true}
+    group_by: [user, src_ip]
+    title: "Privileged account activity by {entity}"
     description: "Audit event: {message}"
     tags: [iam, privilege-escalation]
+
+  - id: firewall_port_scan
+    name: Firewall port scan
+    type: threshold_group
+    enabled: true
+    severity: ERROR
+    mitre: [T1046]
+    formats: [firewall]
+    match:
+      field: fields.action
+      in: [BLOCK, DROP, DENY, REJECT]
+    group_by: [src_ip]
+    distinct_field: fields.dst_port
+    window_seconds: 300
+    threshold: 5
+    title: "Port scan blocked from {entity}"
+    description: "{count} distinct destination ports blocked from {entity}."
+    tags: [firewall, port-scan, reconnaissance]

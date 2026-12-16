@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,11 +26,14 @@ CREATE TABLE IF NOT EXISTS events (
     fields TEXT NOT NULL,
     line_number INTEGER NOT NULL DEFAULT 0,
     offset INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(source, offset)
+    content_hash TEXT NOT NULL DEFAULT '',
+    UNIQUE(source, offset, content_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_template ON events(event_template);
 CREATE INDEX IF NOT EXISTS idx_events_source ON events(source);
+CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);
+CREATE INDEX IF NOT EXISTS idx_events_format ON events(format);
 
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,9 +46,13 @@ CREATE TABLE IF NOT EXISTS incidents (
     summary TEXT NOT NULL,
     score REAL NOT NULL,
     alerts TEXT NOT NULL,
-    events TEXT NOT NULL
+    events TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    mitre TEXT NOT NULL DEFAULT '[]',
+    alert_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_time ON incidents(last_seen);
+CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 
 CREATE TABLE IF NOT EXISTS baselines (
     name TEXT PRIMARY KEY,
@@ -57,6 +66,24 @@ CREATE TABLE IF NOT EXISTS offsets (
     updated TEXT NOT NULL
 );
 """
+
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    raw, message, fields, content='events', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, raw, message, fields)
+    VALUES (new.id, new.raw, new.message, new.fields);
+END;
+CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, raw, message, fields)
+    VALUES ('delete', old.id, old.raw, old.message, old.fields);
+END;
+"""
+
+
+def _raw_hash(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 def _event_dict(event: Event) -> dict[str, Any]:
@@ -105,6 +132,7 @@ def _alert_dict(alert: Alert) -> dict[str, Any]:
         "description": alert.description,
         "score": alert.score,
         "tags": alert.tags,
+        "mitre": alert.mitre,
         "timestamp": (alert.timestamp or alert.event.timestamp).isoformat(),
         "event": _event_dict(alert.event),
     }
@@ -129,6 +157,7 @@ def _alert_from(data: dict[str, Any]) -> Alert:
         description=str(data.get("description", "")),
         score=float(data.get("score", 1.0)),
         tags=list(data.get("tags") or []),
+        mitre=list(data.get("mitre") or []),
         timestamp=event_ts,
     )
 
@@ -143,6 +172,8 @@ def _incident_dict(incident: Incident) -> dict[str, Any]:
         "entities": incident.entities,
         "summary": incident.summary,
         "score": incident.score,
+        "notes": incident.notes,
+        "mitre": incident.mitre,
         "alerts": [_alert_dict(item) for item in incident.alerts],
         "events": [_event_dict(item) for item in incident.events],
     }
@@ -151,6 +182,7 @@ def _incident_dict(incident: Incident) -> dict[str, Any]:
 def _incident_from(row: sqlite3.Row) -> Incident:
     payload = json.loads(row["alerts"] or "[]")
     events_payload = json.loads(row["events"] or "[]")
+    keys = set(row.keys())
     try:
         first_seen = datetime.fromisoformat(row["first_seen"])
         last_seen = datetime.fromisoformat(row["last_seen"])
@@ -167,35 +199,134 @@ def _incident_from(row: sqlite3.Row) -> Incident:
         summary=row["summary"],
         score=float(row["score"]),
         status=row["status"],
+        notes=str(row["notes"]) if "notes" in keys else "",
+        mitre=list(json.loads(row["mitre"] or "[]")) if "mitre" in keys else [],
         id=row["id"],
     )
 
 
 class Storage:
-    """Thread-safe-per-call SQLite store; each operation opens its own connection."""
+    """Thread-safe SQLite store with WAL mode, migrations, and optional FTS5."""
 
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path).expanduser()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = False
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._connections: list[sqlite3.Connection] = []
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = conn
+            with self._conns_lock:
+                self._connections.append(conn)
+        return conn
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._connections)
+            self._connections.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._local = threading.local()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=15)
-        connection.row_factory = sqlite3.Row
+        connection = self._get_connection()
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
             yield connection
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-        finally:
-            connection.close()
 
     def initialize(self) -> None:
         with self.connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
+            self._migrate_columns(connection)
+            self._init_fts(connection)
+
+    @staticmethod
+    def _migrate_columns(connection: sqlite3.Connection) -> None:
+        event_cols = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(events)").fetchall()
+        }
+        if "content_hash" not in event_cols:
+            connection.execute(
+                "ALTER TABLE events ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''"
+            )
+        inc_cols = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(incidents)").fetchall()
+        }
+        if "notes" not in inc_cols:
+            connection.execute(
+                "ALTER TABLE incidents ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
+            )
+        if "mitre" not in inc_cols:
+            connection.execute(
+                "ALTER TABLE incidents ADD COLUMN mitre TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "alert_count" not in inc_cols:
+            connection.execute(
+                "ALTER TABLE incidents ADD COLUMN alert_count INTEGER NOT NULL DEFAULT 0"
+            )
+            for row in connection.execute("SELECT id, alerts FROM incidents").fetchall():
+                count = len(json.loads(row["alerts"] or "[]"))
+                connection.execute(
+                    "UPDATE incidents SET alert_count = ? WHERE id = ?",
+                    (count, row["id"]),
+                )
+
+    def _init_fts(self, connection: sqlite3.Connection) -> None:
+        try:
+            existing_fts = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_fts'"
+            ).fetchone()
+            event_count = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            if not existing_fts and event_count > 200_000:
+                # Avoid creating unpopulated external-content triggers on huge legacy DBs.
+                self._fts_enabled = False
+                return
+            if existing_fts and event_count > 0:
+                if event_count > 200_000:
+                    has_fts = connection.execute(
+                        "SELECT 1 FROM events_fts LIMIT 1"
+                    ).fetchone()
+                    if has_fts is None:
+                        connection.execute("DROP TRIGGER IF EXISTS events_ai")
+                        connection.execute("DROP TRIGGER IF EXISTS events_ad")
+                        connection.execute("DROP TABLE IF EXISTS events_fts")
+                        self._fts_enabled = False
+                        return
+                else:
+                    try:
+                        fts_count = int(
+                            connection.execute("SELECT COUNT(*) FROM events_fts").fetchone()[0]
+                        )
+                    except sqlite3.Error:
+                        fts_count = -1
+                    if fts_count != event_count:
+                        connection.executescript(FTS_SCHEMA)
+                        connection.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
+                        self._fts_enabled = True
+                        return
+            connection.executescript(FTS_SCHEMA)
+            if not existing_fts and event_count > 0:
+                connection.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
+            self._fts_enabled = True
+        except sqlite3.Error:
+            self._fts_enabled = False
 
     def save_events(self, events: list[Event]) -> int:
         """Insert events idempotently; return the number of newly inserted rows."""
@@ -213,30 +344,30 @@ class Storage:
                 json.dumps(event.fields, default=str),
                 event.line_number,
                 event.offset,
+                _raw_hash(event.raw),
             )
             for event in events
         ]
         with self.connect() as connection:
-            before = connection.total_changes
-            connection.executemany(
+            cursor = connection.executemany(
                 """INSERT OR IGNORE INTO events
                    (timestamp, source, format, raw, message, event_template,
-                    severity, fields, line_number, offset)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    severity, fields, line_number, offset, content_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 rows,
             )
-            return connection.total_changes - before
+            return max(0, int(cursor.rowcount))
 
-    def get_events(
+    def _build_event_filters(
         self,
         *,
         source: str | None = None,
         severity: str | None = None,
+        format_name: str | None = None,
         search: str | None = None,
         event_template: str | None = None,
         since: datetime | None = None,
-        limit: int = 500,
-    ) -> list[Event]:
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if source:
@@ -245,6 +376,9 @@ class Storage:
         if severity:
             clauses.append("severity = ?")
             params.append(severity.upper())
+        if format_name:
+            clauses.append("format = ?")
+            params.append(format_name.lower())
         if event_template:
             clauses.append("event_template LIKE ?")
             params.append(f"%{event_template}%")
@@ -256,14 +390,94 @@ class Storage:
             needle = f"%{search}%"
             params.extend([needle, needle, needle])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, min(int(limit), 5000)))
+        return where, params
+
+    @staticmethod
+    def _fts_query(search: str) -> str:
+        tokens = [token.replace('"', '""') for token in search.strip().split() if token]
+        return " AND ".join(f'"{token}"' for token in tokens)
+
+    def get_events(
+        self,
+        *,
+        source: str | None = None,
+        severity: str | None = None,
+        format_name: str | None = None,
+        search: str | None = None,
+        event_template: str | None = None,
+        since: datetime | None = None,
+        limit: int = 500,
+        page_offset: int = 0,
+    ) -> list[Event]:
+        capped_limit = max(1, min(int(limit), 5000))
+        safe_offset = max(0, int(page_offset))
+
+        if search and self._fts_enabled and " " not in search.strip() and search.strip().isalnum():
+            fts_expr = self._fts_query(search)
+            if fts_expr:
+                where, params = self._build_event_filters(
+                    source=source,
+                    severity=severity,
+                    format_name=format_name,
+                    event_template=event_template,
+                    since=since,
+                )
+                extra = "AND" if where else "WHERE"
+                fts_clause = (
+                    f"{where} {extra} events.id IN "
+                    "(SELECT rowid FROM events_fts WHERE events_fts MATCH ?)"
+                )
+                try:
+                    with self.connect() as connection:
+                        rows = connection.execute(
+                            f"""SELECT * FROM events {fts_clause}
+                                ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?""",
+                            [*params, fts_expr, capped_limit, safe_offset],
+                        ).fetchall()
+                    if rows:
+                        return [self._event_from_row(row) for row in rows]
+                except sqlite3.Error:
+                    pass
+
+        where, params = self._build_event_filters(
+            source=source,
+            severity=severity,
+            format_name=format_name,
+            search=search,
+            event_template=event_template,
+            since=since,
+        )
+        params.extend([capped_limit, safe_offset])
         with self.connect() as connection:
             rows = connection.execute(
                 f"""SELECT * FROM events {where}
-                    ORDER BY timestamp DESC, id DESC LIMIT ?""",
+                    ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?""",
                 params,
             ).fetchall()
         return [self._event_from_row(row) for row in rows]
+
+    def count_events(
+        self,
+        *,
+        source: str | None = None,
+        severity: str | None = None,
+        format_name: str | None = None,
+        search: str | None = None,
+        event_template: str | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        where, params = self._build_event_filters(
+            source=source,
+            severity=severity,
+            format_name=format_name,
+            search=search,
+            event_template=event_template,
+            since=since,
+        )
+        with self.connect() as connection:
+            return int(
+                connection.execute(f"SELECT COUNT(*) FROM events {where}", params).fetchone()[0]
+            )
 
     @staticmethod
     def _event_from_row(row: sqlite3.Row) -> Event:
@@ -302,14 +516,17 @@ class Storage:
             incident.score,
             json.dumps(payload["alerts"], default=str),
             json.dumps(payload["events"], default=str),
+            incident.notes,
+            json.dumps(incident.mitre),
+            len(incident.alerts),
         )
         with self.connect() as connection:
             if incident.id is None:
                 cursor = connection.execute(
                     """INSERT INTO incidents
                        (title, severity, status, first_seen, last_seen, entities,
-                        summary, score, alerts, events)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        summary, score, alerts, events, notes, mitre, alert_count)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     values,
                 )
                 incident.id = int(cursor.lastrowid)
@@ -317,7 +534,7 @@ class Storage:
                 connection.execute(
                     """UPDATE incidents SET title=?, severity=?, status=?,
                        first_seen=?, last_seen=?, entities=?, summary=?, score=?,
-                       alerts=?, events=? WHERE id=?""",
+                       alerts=?, events=?, notes=?, mitre=?, alert_count=? WHERE id=?""",
                     values + (incident.id,),
                 )
             return int(incident.id)
@@ -326,6 +543,25 @@ class Storage:
         with self.connect() as connection:
             connection.execute(
                 "UPDATE incidents SET status = ? WHERE id = ?", (status, incident_id)
+            )
+
+    def update_incident(
+        self, incident_id: int, *, status: str | None = None, notes: str | None = None
+    ) -> None:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if notes is not None:
+            clauses.append("notes = ?")
+            params.append(notes)
+        if not clauses:
+            return
+        params.append(incident_id)
+        with self.connect() as connection:
+            connection.execute(
+                f"UPDATE incidents SET {', '.join(clauses)} WHERE id = ?", params
             )
 
     def get_incidents(
@@ -382,6 +618,60 @@ class Storage:
                 (str(source), max(0, int(offset)), datetime.now().isoformat()),
             )
 
+    def clear_all(self) -> None:
+        """Delete all stored events, incidents, baselines, and checkpoints cleanly."""
+        self.close()
+        removed = False
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.db_path}{suffix}")
+            if candidate.exists():
+                try:
+                    candidate.unlink()
+                    removed = True
+                except OSError:
+                    removed = False
+        if not removed:
+            with self.connect() as connection:
+                connection.execute("DROP TRIGGER IF EXISTS events_ai")
+                connection.execute("DROP TRIGGER IF EXISTS events_ad")
+                connection.execute("DROP TABLE IF EXISTS events_fts")
+                connection.execute("DELETE FROM events")
+                connection.execute("DELETE FROM incidents")
+                connection.execute("DELETE FROM baselines")
+                connection.execute("DELETE FROM offsets")
+        self.initialize()
+
+    def delete_source(self, source: str | Path) -> int:
+        """Remove all events and offset checkpoint for a given source path."""
+        key = str(source)
+        with self.connect() as connection:
+            before = connection.total_changes
+            connection.execute("DELETE FROM events WHERE source = ?", (key,))
+            deleted = connection.total_changes - before
+            connection.execute("DELETE FROM offsets WHERE source = ?", (key,))
+            return deleted
+
+    def list_sources(self) -> list[str]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT source FROM events ORDER BY source"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def severity_breakdown(self) -> dict[str, int]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT severity, COUNT(*) FROM events GROUP BY severity"
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
+
+    def format_breakdown(self) -> dict[str, int]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT format, COUNT(*) FROM events GROUP BY format"
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
+
     def metrics(self) -> dict[str, int]:
         """Dashboard counts computed from stored data."""
         with self.connect() as connection:
@@ -396,10 +686,9 @@ class Storage:
             sources = connection.execute(
                 "SELECT COUNT(DISTINCT source) FROM events"
             ).fetchone()[0]
-            alerts = sum(
-                len(json.loads(row[0] or "[]"))
-                for row in connection.execute("SELECT alerts FROM incidents").fetchall()
-            )
+            alerts = connection.execute(
+                "SELECT COALESCE(SUM(alert_count), 0) FROM incidents"
+            ).fetchone()[0]
         return {
             "events": int(events),
             "incidents": int(incidents),
@@ -412,9 +701,14 @@ class Storage:
     def top_entities(self, limit: int = 5) -> list[tuple[str, int]]:
         """Count alert entities across stored incidents."""
         counts: dict[str, int] = {}
-        for incident in self.get_incidents(limit=1000):
-            for alert in incident.alerts:
-                counts[alert.entity] = counts.get(alert.entity, 0) + 1
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT alerts FROM incidents ORDER BY last_seen DESC LIMIT 1000"
+            ).fetchall()
+        for row in rows:
+            for alert in json.loads(row["alerts"] or "[]"):
+                entity = str(alert.get("entity", "unknown"))
+                counts[entity] = counts.get(entity, 0) + 1
         return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
     def highest_severity(self, severities: list[str]) -> str:

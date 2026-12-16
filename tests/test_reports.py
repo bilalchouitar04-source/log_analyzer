@@ -59,6 +59,16 @@ def test_incident_render_includes_alert_details(tmp_path, config):
         first_seen=datetime(2026, 12, 10),
         last_seen=datetime(2026, 12, 10),
         entities=["203.0.113.50"],
+        notes="Escalated to Tier 2",
+        mitre=["T1110"],
     )
-    text = HTMLReportGenerator(tmp_path, config).render([incident], [], {})
+    gen = HTMLReportGenerator(tmp_path, config)
+    text = gen.render([incident], [], {})
     assert "Test incident" in text
+    assert "Escalated to Tier 2" in text
+    assert "T1110" in text
+
+    json_path = gen.generate_json([incident], [], {"events": 0})
+    csv_path = gen.generate_csv([incident])
+    assert json_path.suffix == ".json" and "Escalated to Tier 2" in json_path.read_text(encoding="utf-8")
+    assert csv_path.suffix == ".csv" and "T1110" in csv_path.read_text(encoding="utf-8")

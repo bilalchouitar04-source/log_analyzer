@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from .config import resolve_path
 from .models import Alert, Event, severity_rank
+from .parsers.base import extract_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ class Enricher:
         }
         self.reader: Any | None = None
         self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._lock = threading.Lock()
         database = str(settings.get("geoip_database") or "").strip()
         if database:
             path = resolve_path(Path(database))
@@ -51,9 +54,10 @@ class Enricher:
     def ip_info(self, ip: str) -> dict[str, Any]:
         """Classify an IP and optionally enrich it from a local .mmdb file."""
         key = str(ip).strip()
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return dict(self._cache[key])
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return dict(self._cache[key])
         try:
             address = ipaddress.ip_address(key)
         except ValueError:
@@ -69,33 +73,68 @@ class Enricher:
         )
         info: dict[str, Any] = {
             "ip_class": "private" if is_private else "public",
+            "ip_version": f"IPv{address.version}",
+            "network_scope": (
+                "Loopback"
+                if address.is_loopback
+                else "Link-Local"
+                if address.is_link_local
+                else "Private LAN"
+                if is_private
+                else "Public Internet"
+            ),
             "country": "",
             "city": "",
         }
-        if self.reader is not None:
-            try:
-                response = self.reader.city(str(address))
-                info["country"] = (response.country.names or {}).get("en", "") or response.country.iso_code or ""
-                info["city"] = (response.city.names or {}).get("en", "")
-            except Exception as exc:
-                logger.debug("GeoIP lookup failed for %s: %s", key, exc)
-        self._cache[key] = dict(info)
-        if len(self._cache) > self.cache_size:
-            self._cache.popitem(last=False)
+        with self._lock:
+            if self.reader is not None:
+                try:
+                    response = self.reader.city(str(address))
+                    info["country"] = (response.country.names or {}).get("en", "") or response.country.iso_code or ""
+                    info["city"] = (response.city.names or {}).get("en", "")
+                except Exception as exc:
+                    logger.debug("GeoIP lookup failed for %s: %s", key, exc)
+            self._cache[key] = dict(info)
+            if len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
         return dict(info)
 
     def enrich_event(self, event: Event) -> Event:
-        """Attach IP context and a numeric severity score in-place."""
-        ip = event.fields.get("src_ip") or event.fields.get("ip")
-        info = self.ip_info(str(ip)) if ip else {"ip_class": "unknown"}
+        """Attach IP context, extracted indicators, and a numeric severity score in-place."""
+        if not event.src_ip:
+            for key, value in extract_context_fields(event.message).items():
+                event.fields.setdefault(key, value)
+        ip = event.src_ip
+        info = (
+            self.ip_info(ip)
+            if ip
+            else {
+                "ip_class": "local",
+                "ip_version": "",
+                "network_scope": "Local / Host",
+                "country": "",
+                "city": "",
+            }
+        )
+        if ip and not event.fields.get("src_ip"):
+            event.fields["src_ip"] = ip
         event.fields["src_ip_class"] = info["ip_class"]
+        event.fields["ip_version"] = info.get("ip_version", "")
+        event.fields["network_scope"] = info.get("network_scope", info["ip_class"])
         event.fields["src_country"] = info.get("country", "")
         event.fields["src_city"] = info.get("city", "")
         score = int(self.weights.get(event.severity.upper(), 0))
+        risk_tags: list[str] = list(event.fields.get("attack_patterns") or [])
         if event.fields.get("attack_patterns"):
             score += 4
         if info["ip_class"] == "public":
             score += 1
+            if "public_ip" not in risk_tags:
+                risk_tags.append("public_ip")
+        if event.user == "root" or event.fields.get("target_user") == "root":
+            risk_tags.append("root_context")
+        if risk_tags:
+            event.fields["risk_tags"] = risk_tags
         event.fields["severity_score"] = score
         return event
 

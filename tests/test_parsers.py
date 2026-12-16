@@ -72,3 +72,56 @@ def test_normalize_tokens_is_stable():
     assert normalize_tokens("Failed for 10.0.0.5 from 443 port 0xdeadbeef 42") == (
         "Failed for <IP> from <NUM> port <HEX> <NUM>"
     )
+
+
+def test_firewall_and_rfc5424_and_web_xss_parsers():
+    fw = get_parser("firewall").parse(
+        "Dec 10 09:00:00 fw kernel: [UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.50 DST=10.0.0.5 PROTO=TCP SPT=55555 DPT=22",
+        "ufw.log",
+    )
+    assert fw is not None
+    assert fw.format == "firewall"
+    assert fw.fields["src_ip"] == "203.0.113.50"
+    assert fw.fields["dst_port"] == "22"
+    assert fw.fields["action"] == "BLOCK"
+    assert fw.severity == "WARNING"
+
+    rfc5424 = get_parser("syslog").parse(
+        "<34>1 2026-12-10T09:10:01Z srv-01 app 123 ID1 - error: disk full",
+        "syslog",
+    )
+    assert rfc5424 is not None
+    assert rfc5424.fields["host"] == "srv-01"
+    assert rfc5424.fields["process"] == "app"
+    assert rfc5424.severity == "ERROR"
+
+    xss = get_parser("web").parse(
+        '203.0.113.50 - - [10/Dec/2026:09:20:01 +0000] "GET /search?q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1" 200 100 "-" "nikto/2.1"',
+        "access.log",
+    )
+    assert xss is not None
+    assert "xss" in xss.fields["attack_patterns"]
+    assert "scanner" in xss.fields["attack_patterns"]
+    assert xss.severity == "ERROR"
+
+
+def test_syslog_and_raw_extract_ips_ports_and_users():
+    from core.ingest import FallbackParser
+
+    sys_ev = get_parser("syslog").parse(
+        "Dec 10 09:31:12 srv-01 sshd[1300]: error: maximum authentication attempts exceeded for invalid user test from 198.51.100.20 port 2222",
+        "syslog",
+    )
+    assert sys_ev is not None
+    assert sys_ev.src_ip == "198.51.100.20"
+    assert sys_ev.user == "test"
+    assert sys_ev.port == "2222"
+
+    raw_ev = FallbackParser().parse(
+        "2026-12-10 10:00:00 failed connection from 203.0.113.77 port 8443 https://evil.example/a",
+        "custom.log",
+    )
+    assert raw_ev.format == "raw"
+    assert raw_ev.src_ip == "203.0.113.77"
+    assert raw_ev.port == "8443"
+    assert raw_ev.fields["urls"] == ["https://evil.example/a"]

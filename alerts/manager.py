@@ -7,6 +7,7 @@ from .base import DispatchResult, Dispatcher
 from .cooldown import CooldownGuard
 from .email import EmailDispatcher
 from .telegram import TelegramDispatcher
+from .webhook import WebhookDispatcher
 
 
 class AlertManager:
@@ -15,13 +16,27 @@ class AlertManager:
     def __init__(self, config: dict):
         settings = config.get("alerts", {})
         self.enabled = bool(settings.get("enabled", False))
+        self.auto_dispatch = bool(settings.get("auto_dispatch", False))
+        pair_cd = settings.get("per_pair_cooldown_seconds")
+        rule_cd = int(settings.get("cooldown_seconds", 900))
+        entity_cd = int(settings.get("per_entity_cooldown_seconds", 1800))
+        if rule_cd == 0 and entity_cd == 0:
+            effective_rule, effective_entity, effective_pair = 0, 0, 0
+        elif pair_cd is not None and rule_cd == 900 and entity_cd == 1800:
+            effective_rule, effective_entity, effective_pair = 0, 0, int(pair_cd)
+        else:
+            effective_rule, effective_entity = rule_cd, entity_cd
+            effective_pair = int(pair_cd) if pair_cd is not None else 0
         self.guard = CooldownGuard(
-            rule_seconds=int(settings.get("cooldown_seconds", 900)),
-            entity_seconds=int(settings.get("per_entity_cooldown_seconds", 1800)),
+            rule_seconds=effective_rule,
+            entity_seconds=effective_entity,
+            pair_seconds=effective_pair,
+            allow_severity_escalation=bool(settings.get("allow_severity_escalation", True)),
         )
         self.dispatchers: list[Dispatcher] = [
             EmailDispatcher(settings.get("email", {})),
             TelegramDispatcher(settings.get("telegram", {})),
+            WebhookDispatcher(settings.get("webhook", {})),
         ]
 
     @staticmethod
@@ -49,7 +64,9 @@ class AlertManager:
             return []
         results: list[DispatchResult] = []
         for alert in alerts:
-            if not self.guard.check_and_record(alert.rule_id, alert.entity):
+            if not self.guard.check_and_record(
+                alert.rule_id, alert.entity, severity=alert.severity
+            ):
                 continue
             incident = self._incident_for(alert, incidents)
             for dispatcher in self.dispatchers:

@@ -5,6 +5,7 @@ version: 1
 
 alerts:
   enabled: false
+  auto_dispatch: false
   email:
     enabled: false
     smtp_host: "smtp.example.com"
@@ -18,6 +19,11 @@ alerts:
     enabled: false
     bot_token: "REPLACE_ME"
     chat_id: "REPLACE_ME"
+    timeout_seconds: 10
+  webhook:
+    enabled: false
+    url: "https://hooks.example.com/services/REPLACE_ME"
+    format: "generic"
     timeout_seconds: 10
 
 enrichment:

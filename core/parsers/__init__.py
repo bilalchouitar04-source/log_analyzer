@@ -8,6 +8,7 @@ from .base import (
     registered_parsers,
 )
 from .auth import AuthParser
+from .firewall import FirewallParser
 from .json import JsonParser
 from .syslog import SyslogParser
 from .web import WebParser
@@ -15,6 +16,7 @@ from .web import WebParser
 __all__ = [
     "AuthParser",
     "BaseParser",
+    "FirewallParser",
     "JsonParser",
     "SyslogParser",
     "WebParser",

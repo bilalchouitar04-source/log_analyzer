@@ -5,6 +5,7 @@ from .cooldown import CooldownGuard
 from .email import EmailDispatcher
 from .manager import AlertManager
 from .telegram import TelegramDispatcher
+from .webhook import WebhookDispatcher
 
 __all__ = [
     "AlertManager",
@@ -13,4 +14,5 @@ __all__ = [
     "Dispatcher",
     "EmailDispatcher",
     "TelegramDispatcher",
+    "WebhookDispatcher",
 ]

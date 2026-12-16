@@ -92,3 +92,19 @@ def test_disabled_detector_is_silent():
     config["detectors"]["enabled"]["ml"] = False
     detector = MlDetector(config)
     assert detector.observe([make_anomaly()] * 60) == []
+
+
+def test_mid_batch_refit_preserves_event_alignment_and_does_not_skip():
+    detector = MlDetector(tuned_config(warmup_events=20, min_samples=10, fit_interval=20, max_samples=100))
+    assert detector.observe([make_normal(i) for i in range(20)]) == []
+
+    # Anomaly on the exact 20th event (previously skipped by fit_interval reset)
+    batch_at_boundary = [make_normal(20 + i) for i in range(19)] + [make_anomaly()]
+    alerts = detector.observe(batch_at_boundary)
+    assert any(a.event.message == "suspicious request" and a.entity == "203.0.113.50" for a in alerts)
+
+    # Anomaly after a 25-event batch still attaches to the exact anomaly Event object
+    batch_past_boundary = [make_normal(50 + i) for i in range(24)] + [make_anomaly()]
+    alerts2 = detector.observe(batch_past_boundary)
+    assert any(a.event.message == "suspicious request" and a.entity == "203.0.113.50" for a in alerts2)
+    assert len(detector.samples) <= 100
